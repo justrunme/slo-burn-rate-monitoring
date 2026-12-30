@@ -4,15 +4,43 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "slo-backtest"
-version = "0.1.0"
+version = "0.2.0"
 description = "Backtest multi-window multi-burn-rate SLO alerts against recorded fixtures or Prometheus."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
 dependencies = ["PyYAML"]
+authors = [{ name = "SLO Backtest Maintainers" }]
+keywords = ["slo", "prometheus", "burn-rate", "backtest"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: System Administrators",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: System :: Monitoring",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff", "mypy", "build", "types-PyYAML"]
 
 [project.scripts]
 slo-backtest = "slo_backtest.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+slo_backtest = ["py.typed"]
+
+[tool.ruff]
+target-version = "py310"
+src = ["src", "tests"]
+
+[tool.mypy]
+python_version = "3.10"
+warn_unused_ignores = true
+check_untyped_defs = true
+pretty = true

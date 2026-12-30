@@ -1,0 +1,117 @@
+name: SLO Backtest
+description: Replay multi-window burn-rate SLO alerts against a fixture or Prometheus
+branding:
+  icon: activity
+  color: blue
+inputs:
+  spec:
+    description: Path to an SLO YAML spec. Repeat with extra specs in a later step if needed.
+    required: true
+  fixture:
+    description: Path to a recorded JSON fixture
+    required: false
+    default: ""
+  prometheus-url:
+    description: Prometheus base URL
+    required: false
+    default: ""
+  compare:
+    description: Optional second spec YAML to compare against spec
+    required: false
+    default: ""
+  format:
+    description: Output format (table, json, or markdown)
+    required: false
+    default: table
+  max-missed-incidents:
+    description: Fail the action if missed incidents exceed this count. Empty disables the gate.
+    required: false
+    default: ""
+  check-rules:
+    description: If true, verify prometheus/rules/slo-rules.yml matches generated rules
+    required: false
+    default: "false"
+outputs:
+  page-alerts:
+    description: Page alert episode count from the backtest
+    value: ${{ steps.backtest.outputs.page-alerts }}
+  paging-minutes:
+    description: Total paging minutes from the backtest
+    value: ${{ steps.backtest.outputs.paging-minutes }}
+  missed-incidents:
+    description: Missed incident count from the backtest
+    value: ${{ steps.backtest.outputs.missed-incidents }}
+  report-file:
+    description: Path to the rendered backtest report
+    value: ${{ steps.backtest.outputs.report-file }}
+runs:
+  using: composite
+  steps:
+    - name: Install slo-backtest
+      shell: bash
+      run: python -m pip install "${GITHUB_ACTION_PATH}"
+    - name: Check generated Prometheus rules
+      if: ${{ inputs.check-rules == 'true' }}
+      shell: bash
+      run: slo-backtest generate-rules --spec slo/checkout-api.yaml --output prometheus/rules/slo-rules.yml --check
+    - name: Run SLO backtest
+      id: backtest
+      shell: bash
+      env:
+        SPEC: ${{ inputs.spec }}
+        FIXTURE: ${{ inputs.fixture }}
+        PROMETHEUS_URL: ${{ inputs.prometheus-url }}
+        COMPARE: ${{ inputs.compare }}
+        FORMAT: ${{ inputs.format }}
+        MAX_MISSED: ${{ inputs.max-missed-incidents }}
+        JSON_FILE: ${{ runner.temp }}/slo-backtest-report.json
+        REPORT_FILE: ${{ runner.temp }}/slo-backtest-report.txt
+      run: |
+        set -euo pipefail
+        args=(--spec "$SPEC" --format "$FORMAT" --output "$REPORT_FILE")
+        json_args=(--spec "$SPEC" --format json --output "$JSON_FILE")
+        if [[ -n "${FIXTURE}" ]]; then
+          args+=(--fixture "$FIXTURE")
+          json_args+=(--fixture "$FIXTURE")
+        elif [[ -n "${PROMETHEUS_URL}" ]]; then
+          args+=(--prometheus-url "$PROMETHEUS_URL")
+          json_args+=(--prometheus-url "$PROMETHEUS_URL")
+        else
+          echo "fixture or prometheus-url is required" >&2
+          exit 1
+        fi
+        if [[ -n "${COMPARE}" ]]; then
+          args+=(--compare "$COMPARE")
+          json_args+=(--compare "$COMPARE")
+        fi
+        slo-backtest "${args[@]}"
+        slo-backtest "${json_args[@]}"
+        python - <<'PY'
+        import json
+        import os
+        from pathlib import Path
+
+        payload = json.loads(Path(os.environ["JSON_FILE"]).read_text(encoding="utf-8"))
+        if "deltas" in payload:
+            source = payload["candidate"]
+        elif "results" in payload:
+            source = payload
+        else:
+            source = payload
+        page_alerts = source.get("page_alerts_count", 0)
+        paging_minutes = source.get("total_paging_minutes", 0)
+        missed = source.get("missed_incidents", 0)
+        if isinstance(missed, list):
+            missed = len(missed)
+        output = Path(os.environ["GITHUB_OUTPUT"])
+        with output.open("a", encoding="utf-8") as handle:
+            handle.write(f"page-alerts={page_alerts}\n")
+            handle.write(f"paging-minutes={paging_minutes}\n")
+            handle.write(f"missed-incidents={missed}\n")
+            handle.write(f"report-file={os.environ['REPORT_FILE']}\n")
+        max_missed = os.environ.get("MAX_MISSED", "").strip()
+        if max_missed and int(missed) > int(max_missed):
+            raise SystemExit(
+                f"missed incidents {missed} exceed max-missed-incidents {max_missed}"
+            )
+        PY

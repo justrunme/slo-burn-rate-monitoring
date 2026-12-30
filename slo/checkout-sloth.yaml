@@ -1,0 +1,19 @@
+version: "prometheus/v1"
+service: checkout-api
+slos:
+  - name: requests-availability
+    objective: 99.9
+    sli:
+      events:
+        error_query: sum(rate(http_requests_total{service="checkout-api",code=~"5.."}[{{.window}}]))
+        total_query: sum(rate(http_requests_total{service="checkout-api"}[{{.window}}]))
+    alerting:
+      name: CheckoutAPIAlert
+      labels:
+        team: checkout
+      page_alert:
+        labels:
+          severity: page
+      ticket_alert:
+        labels:
+          severity: ticket
