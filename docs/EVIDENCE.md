@@ -110,4 +110,38 @@ Multi-day outage shapes are verified against deterministic fixtures and promtool
 
 ## v0.2.0 verification
 
-v0.2.0 CI output is not recorded here yet. Capture the real GitHub Actions results after the pipeline runs.
+Verified GitHub Actions CI results from 2026-12-30.
+
+- Release / PR: v0.2.0 (PR #3: https://github.com/justrunme/slo-burn-rate-monitoring/pull/3)
+- Date: 2026-12-30
+- Environment: GitHub Actions ubuntu-latest, Python 3.12, Docker prom/prometheus:v2.54.1, promtool, Alertmanager v0.27.0
+- CI run URL: https://github.com/justrunme/slo-burn-rate-monitoring/actions/runs/52842848734
+- Jobs:
+  - quality-and-unit: success (ruff passed, mypy passed across 9 source files, 27 pytest passed, wheel slo_backtest-0.2.0-py3-none-any.whl built and installed, promtool check/test rules passed, composite action verified)
+  - live-30d-backfill: success (55s)
+  - compose-smoke: success (2m0s)
+
+### Real 30-day live Prometheus TSDB backfill
+
+Job `live-30d-backfill` runs `scripts/backfill-30d-ci.sh` using `promtool tsdb create-blocks-from openmetrics`.
+
+#### Multi-SLO run
+
+Command covering `slo/checkout-api.yaml` and `slo/checkout-openslo.yaml` against live Prometheus over a 30d window.
+
+Verified results:
+
+- Each SLO: page_alerts_count=3, total_paging_minutes=405, error_budget_consumed_pct=24.10, missed_incidents=0
+- Combined assertion: live 30d backtest reported 6 page alert(s) and 0 missed incident(s)
+
+#### Threshold tuning
+
+Threshold tuning on live 30d Prometheus data with `slo-backtest tune`.
+
+Verified results:
+
+- Rank 1 candidate: fast_burn=16 (5m/1h), slow_burn=7.50 (30m/6h) -> pages=3, paging_min=325 (down from 405), missed=0, mttd=175.01
+
+### Scope note
+
+The 30-day TSDB backfill uses deterministically generated OpenMetrics traffic with labeled outage shapes rather than production traffic. Point `--prometheus-url` at a production Prometheus to backtest real service history.
