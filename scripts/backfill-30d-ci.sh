@@ -17,7 +17,6 @@ trap cleanup EXIT
 
 rm -rf "${WORKDIR}"
 mkdir -p "${TSDB_DIR}"
-chmod 777 "${TSDB_DIR}"
 
 slo-backtest gen-openmetrics \
   --output "${METRICS_FILE}" \
@@ -25,14 +24,14 @@ slo-backtest gen-openmetrics \
   --days 30
 
 docker run --rm --entrypoint promtool \
+  --user "$(id -u):$(id -g)" \
   -v "${WORKDIR}:/data" \
   -v "${TSDB_DIR}:/prometheus" \
   "${PROM_IMAGE}" \
   tsdb create-blocks-from openmetrics /data/metrics.om /prometheus
 
-chmod -R a+rX "${TSDB_DIR}"
-
 docker run -d --name "${CONTAINER_NAME}" \
+  --user "$(id -u):$(id -g)" \
   -p "127.0.0.1:${PROM_PORT}:9090" \
   -v "${TSDB_DIR}:/prometheus" \
   "${PROM_IMAGE}" \
