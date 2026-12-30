@@ -107,3 +107,7 @@ Verified results:
 ### Scope note
 
 Multi-day outage shapes are verified against deterministic fixtures and promtool tests. The live Prometheus backtest runs against a short 15-minute window generated during the Compose smoke run.
+
+## v0.2.0 verification
+
+v0.2.0 CI output is not recorded here yet. Capture the real GitHub Actions results after the pipeline runs.

@@ -1,13 +1,22 @@
-"""Render backtest summaries as table, JSON, or Markdown."""
+"""Render backtest, compare, multi-SLO, and tune results as table, JSON, or Markdown."""
 
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 
-from slo_backtest.engine import BacktestSummary, CompareResult, isoformat
+from slo_backtest.models import (
+    BacktestResult,
+    CompareResult,
+    MultiBacktestResult,
+    TuneCandidate,
+    isoformat,
+)
+
+Formattable = BacktestResult | CompareResult | MultiBacktestResult | Sequence[TuneCandidate]
 
 
-def _fmt_number(value: float | int | None, digits: int = 2) -> str:
+def _fmt_number(value: float | None, digits: int = 2) -> str:
     if value is None:
         return "n/a"
     if isinstance(value, int) and not isinstance(value, bool):
@@ -32,7 +41,17 @@ def _table(headers: list[str], rows: list[list[str]]) -> str:
     return "\n".join(lines)
 
 
-def format_summary_table(summary: BacktestSummary) -> str:
+def _md_table(headers: list[str], rows: list[list[str]]) -> str:
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join("---" for _ in headers) + " |",
+    ]
+    for row in rows:
+        lines.append("| " + " | ".join(row) + " |")
+    return "\n".join(lines)
+
+
+def format_summary_table(summary: BacktestResult) -> str:
     lines = [
         f"SLO backtest: {summary.service} {summary.spec_name}",
         f"objective: {summary.objective * 100:.3f}%",
@@ -157,7 +176,77 @@ def format_compare_table(result: CompareResult) -> str:
     return "\n".join(lines) + "\n"
 
 
-def format_summary_json(summary: BacktestSummary) -> str:
+def format_multi_table(result: MultiBacktestResult) -> str:
+    lines = [
+        f"SLO multi backtest: {len(result.results)} specifications",
+        "",
+        _table(
+            ["service", "slo", "pages", "tickets", "paging_min", "missed", "mttd"],
+            [
+                [
+                    item.service,
+                    item.spec_name,
+                    str(item.page_alerts_count),
+                    str(item.ticket_alerts_count),
+                    _fmt_number(item.total_paging_minutes),
+                    str(len(item.missed_incidents)),
+                    _fmt_number(item.mean_time_to_detect_minutes),
+                ]
+                for item in result.results
+            ],
+        ),
+    ]
+    for item in result.results:
+        lines.extend(["", format_summary_table(item).rstrip()])
+    return "\n".join(lines) + "\n"
+
+
+def format_tune_table(candidates: Sequence[TuneCandidate]) -> str:
+    lines = [
+        "SLO threshold tune",
+        f"candidates: {len(candidates)}",
+        "",
+    ]
+    if not candidates:
+        lines.append("none")
+        return "\n".join(lines) + "\n"
+    lines.append(
+        _table(
+            [
+                "rank",
+                "fast_burn",
+                "fast_short",
+                "fast_long",
+                "slow_burn",
+                "slow_short",
+                "slow_long",
+                "pages",
+                "paging_min",
+                "missed",
+                "mttd",
+            ],
+            [
+                [
+                    str(index),
+                    _fmt_number(item.fast_burn),
+                    item.fast_short,
+                    item.fast_long,
+                    _fmt_number(item.slow_burn),
+                    item.slow_short,
+                    item.slow_long,
+                    str(item.page_alerts_count),
+                    _fmt_number(item.total_paging_minutes),
+                    str(item.missed_incidents),
+                    _fmt_number(item.mean_time_to_detect_minutes),
+                ]
+                for index, item in enumerate(candidates, start=1)
+            ],
+        )
+    )
+    return "\n".join(lines) + "\n"
+
+
+def format_summary_json(summary: BacktestResult) -> str:
     return json.dumps(summary.to_dict(), indent=2, sort_keys=True) + "\n"
 
 
@@ -165,17 +254,19 @@ def format_compare_json(result: CompareResult) -> str:
     return json.dumps(result.to_dict(), indent=2, sort_keys=True) + "\n"
 
 
-def _md_table(headers: list[str], rows: list[list[str]]) -> str:
-    lines = [
-        "| " + " | ".join(headers) + " |",
-        "| " + " | ".join("---" for _ in headers) + " |",
-    ]
-    for row in rows:
-        lines.append("| " + " | ".join(row) + " |")
-    return "\n".join(lines)
+def format_multi_json(result: MultiBacktestResult) -> str:
+    return json.dumps(result.to_dict(), indent=2, sort_keys=True) + "\n"
 
 
-def format_summary_markdown(summary: BacktestSummary) -> str:
+def format_tune_json(candidates: Sequence[TuneCandidate]) -> str:
+    payload = {
+        "candidates": [item.to_dict() for item in candidates],
+        "count": len(candidates),
+    }
+    return json.dumps(payload, indent=2, sort_keys=True) + "\n"
+
+
+def format_summary_markdown(summary: BacktestResult) -> str:
     lines = [
         f"# SLO backtest report: {summary.service} {summary.spec_name}",
         "",
@@ -308,7 +399,78 @@ def format_compare_markdown(result: CompareResult) -> str:
     return "\n".join(lines) + "\n"
 
 
-def format_result(result: BacktestSummary | CompareResult, output_format: str) -> str:
+def format_multi_markdown(result: MultiBacktestResult) -> str:
+    lines = [
+        f"# SLO multi backtest: {len(result.results)} specifications",
+        "",
+        _md_table(
+            ["Service", "SLO", "Pages", "Tickets", "Paging min", "Missed", "MTTD"],
+            [
+                [
+                    item.service,
+                    item.spec_name,
+                    str(item.page_alerts_count),
+                    str(item.ticket_alerts_count),
+                    _fmt_number(item.total_paging_minutes),
+                    str(len(item.missed_incidents)),
+                    _fmt_number(item.mean_time_to_detect_minutes),
+                ]
+                for item in result.results
+            ],
+        ),
+    ]
+    for item in result.results:
+        lines.extend(["", format_summary_markdown(item).rstrip()])
+    return "\n".join(lines) + "\n"
+
+
+def format_tune_markdown(candidates: Sequence[TuneCandidate]) -> str:
+    lines = [
+        "# SLO threshold tune",
+        "",
+        f"Candidates: {len(candidates)}",
+        "",
+    ]
+    if not candidates:
+        lines.append("No candidate kept every labeled incident.")
+        return "\n".join(lines) + "\n"
+    lines.append(
+        _md_table(
+            [
+                "Rank",
+                "Fast burn",
+                "Fast short",
+                "Fast long",
+                "Slow burn",
+                "Slow short",
+                "Slow long",
+                "Pages",
+                "Paging min",
+                "Missed",
+                "MTTD",
+            ],
+            [
+                [
+                    str(index),
+                    _fmt_number(item.fast_burn),
+                    item.fast_short,
+                    item.fast_long,
+                    _fmt_number(item.slow_burn),
+                    item.slow_short,
+                    item.slow_long,
+                    str(item.page_alerts_count),
+                    _fmt_number(item.total_paging_minutes),
+                    str(item.missed_incidents),
+                    _fmt_number(item.mean_time_to_detect_minutes),
+                ]
+                for index, item in enumerate(candidates, start=1)
+            ],
+        )
+    )
+    return "\n".join(lines) + "\n"
+
+
+def format_result(result: Formattable, output_format: str) -> str:
     if output_format not in {"table", "json", "markdown"}:
         raise ValueError(f"unsupported format: {output_format}")
     if isinstance(result, CompareResult):
@@ -317,10 +479,21 @@ def format_result(result: BacktestSummary | CompareResult, output_format: str) -
         if output_format == "json":
             return format_compare_json(result)
         return format_compare_markdown(result)
+    if isinstance(result, MultiBacktestResult):
+        if output_format == "table":
+            return format_multi_table(result)
+        if output_format == "json":
+            return format_multi_json(result)
+        return format_multi_markdown(result)
+    if isinstance(result, BacktestResult):
+        if output_format == "table":
+            return format_summary_table(result)
+        if output_format == "json":
+            return format_summary_json(result)
+        return format_summary_markdown(result)
+    candidates = list(result)
     if output_format == "table":
-        return format_summary_table(result)
+        return format_tune_table(candidates)
     if output_format == "json":
-        return format_summary_json(result)
-    return format_summary_markdown(result)
-
-
+        return format_tune_json(candidates)
+    return format_tune_markdown(candidates)

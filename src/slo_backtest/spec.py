@@ -1,15 +1,28 @@
-"""Load lab SLO YAML and OpenSLO v1 documents into a normalized SLOSpec."""
+"""Parse lab, OpenSLO v1, and Sloth YAML into a list of SLOSpec values."""
 
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+from slo_backtest.models import BurnTier, MetricQueries, SLOSpec
+
 DURATION_RE = re.compile(r"^(\d+)(ms|s|m|h|d|w)$")
+
+DEFAULT_RECORDING_WINDOWS = (
+    "5m",
+    "30m",
+    "1h",
+    "2h",
+    "6h",
+    "1d",
+    "3d",
+    "30d",
+)
 
 DEFAULT_BURN_TIERS = (
     {
@@ -47,43 +60,7 @@ class SpecError(ValueError):
     """Raised when an SLO document cannot be parsed."""
 
 
-@dataclass(frozen=True)
-class BurnTier:
-    name: str
-    burn_rate: float
-    short_window: str
-    long_window: str
-    short_window_seconds: int
-    long_window_seconds: int
-    severity: str
-
-
-@dataclass(frozen=True)
-class MetricQueries:
-    total_query: str
-    error_query: str | None = None
-    good_query: str | None = None
-
-
-@dataclass(frozen=True)
-class SLOSpec:
-    name: str
-    service: str
-    objective: float
-    window_days: float
-    tiers: list[BurnTier]
-    queries: MetricQueries = field(
-        default_factory=lambda: MetricQueries(
-            total_query='sum(rate(http_requests_total{service="{service}"}[{window}]))',
-            error_query=(
-                'sum(rate(http_requests_total{service="{service}",code=~"5.."}[{window}]))'
-            ),
-        )
-    )
-    source_format: str = "lab"
-
-
-def parse_duration(value: str | int | float) -> int:
+def parse_duration(value: str | float) -> int:
     if isinstance(value, (int, float)):
         seconds = int(value)
         if seconds <= 0:
@@ -109,8 +86,17 @@ def parse_duration(value: str | int | float) -> int:
     return seconds
 
 
-def duration_to_days(value: str | int | float) -> float:
+def duration_to_days(value: str | float) -> float:
     return parse_duration(value) / 86400.0
+
+
+def window_label(days: float) -> str:
+    if days == int(days):
+        return f"{int(days)}d"
+    hours = days * 24.0
+    if hours == int(hours):
+        return f"{int(hours)}h"
+    return f"{round(days * 86400.0)}s"
 
 
 def _as_objective(value: Any) -> float:
@@ -120,6 +106,7 @@ def _as_objective(value: Any) -> float:
         raise SpecError(f"invalid objective: {value}") from exc
     if objective > 1.0:
         objective = objective / 100.0
+    objective = round(objective, 12)
     if not 0.0 < objective < 1.0:
         raise SpecError(f"objective must be between 0 and 1: {value}")
     return objective
@@ -186,6 +173,39 @@ def _mapping_tiers(raw_tiers: Any) -> list[BurnTier] | None:
     return [_tier_from_mapping(item, index) for index, item in enumerate(raw_tiers)]
 
 
+def _unique_windows(windows: Sequence[str], extra: Sequence[str] = ()) -> tuple[str, ...]:
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for window in list(windows) + list(extra):
+        text = str(window).strip()
+        if not text or text in seen:
+            continue
+        parse_duration(text)
+        seen.add(text)
+        ordered.append(text)
+    return tuple(ordered)
+
+
+def _recording_windows_for(
+    document: dict[str, Any] | None,
+    tiers: list[BurnTier],
+    slo_window: str,
+) -> tuple[str, ...]:
+    raw: list[str] = []
+    if document:
+        recording = document.get("recording")
+        if isinstance(recording, dict):
+            listed = recording.get("error_ratio_windows")
+            if isinstance(listed, list):
+                raw = [str(item) for item in listed]
+    base = raw or list(DEFAULT_RECORDING_WINDOWS)
+    extra = [slo_window]
+    for tier in tiers:
+        extra.append(tier.short_window)
+        extra.append(tier.long_window)
+    return _unique_windows(base, extra)
+
+
 def _load_lab_spec(document: dict[str, Any]) -> SLOSpec:
     service = str(document.get("service") or "").strip()
     if not service:
@@ -195,7 +215,7 @@ def _load_lab_spec(document: dict[str, Any]) -> SLOSpec:
         raise SpecError("lab SLO spec is missing availability")
     name = str(availability.get("name") or "availability")
     objective = _as_objective(availability.get("objective"))
-    window = availability.get("window") or "30d"
+    window = str(availability.get("window") or "30d")
     tiers = _mapping_tiers(document.get("burn_rate_tiers")) or default_tiers()
     return SLOSpec(
         name=name,
@@ -205,6 +225,7 @@ def _load_lab_spec(document: dict[str, Any]) -> SLOSpec:
         tiers=tiers,
         queries=_lab_queries(availability, service),
         source_format="lab",
+        recording_windows=_recording_windows_for(document, tiers, window),
     )
 
 
@@ -266,9 +287,8 @@ def _openslo_queries(indicator: Any, service: str) -> MetricQueries:
 
 
 def _tiers_from_alert_policy(document: dict[str, Any]) -> list[BurnTier] | None:
-    spec = document.get("spec") if isinstance(document.get("spec"), dict) else document
-    if not isinstance(spec, dict):
-        return None
+    raw_spec = document.get("spec")
+    spec: dict[str, Any] = raw_spec if isinstance(raw_spec, dict) else document
     for key in ("burn_rate_tiers", "burnRateTiers", "tiers"):
         tiers = _mapping_tiers(spec.get(key) or document.get(key))
         if tiers:
@@ -281,7 +301,8 @@ def _tiers_from_alert_policy(document: dict[str, Any]) -> list[BurnTier] | None:
         if not isinstance(condition, dict):
             continue
         kind = str(condition.get("kind") or "")
-        body = condition.get("spec") if isinstance(condition.get("spec"), dict) else condition
+        raw_body = condition.get("spec")
+        body: dict[str, Any] = raw_body if isinstance(raw_body, dict) else condition
         if kind.lower() not in {"burnrate", "burn_rate", ""}:
             continue
         if "threshold" not in body and "burn_rate" not in body and "burnRate" not in body:
@@ -314,7 +335,8 @@ def _tiers_from_alert_policy(document: dict[str, Any]) -> list[BurnTier] | None:
 def _load_openslo_spec(
     document: dict[str, Any], extra_documents: list[dict[str, Any]]
 ) -> SLOSpec:
-    metadata = document.get("metadata") if isinstance(document.get("metadata"), dict) else {}
+    raw_metadata = document.get("metadata")
+    metadata: dict[str, Any] = raw_metadata if isinstance(raw_metadata, dict) else {}
     spec = document.get("spec")
     if not isinstance(spec, dict):
         raise SpecError("OpenSLO document is missing spec")
@@ -353,33 +375,149 @@ def _load_openslo_spec(
         tiers=tiers,
         queries=_openslo_queries(spec.get("indicator"), service),
         source_format="openslo",
+        recording_windows=_recording_windows_for(spec, tiers, window),
     )
 
 
-def load_slo_spec(path: str | Path) -> SLOSpec:
-    spec_path = Path(path)
-    if not spec_path.is_file():
-        raise SpecError(f"SLO spec not found: {spec_path}")
+def _sloth_queries(sli: Any, service: str) -> MetricQueries:
+    fallback_total = f'sum(rate(http_requests_total{{service="{service}"}}[{{{{.window}}}}]))'
+    fallback_error = (
+        f'sum(rate(http_requests_total{{service="{service}",code=~"5.."}}[{{{{.window}}}}]))'
+    )
+    if not isinstance(sli, dict):
+        return MetricQueries(total_query=fallback_total, error_query=fallback_error)
+    events = sli.get("events")
+    if isinstance(events, dict):
+        total_query = str(events.get("total_query") or fallback_total)
+        error_query = events.get("error_query")
+        good_query = events.get("good_query")
+        if error_query:
+            return MetricQueries(total_query=total_query, error_query=str(error_query))
+        if good_query:
+            return MetricQueries(total_query=total_query, good_query=str(good_query))
+        return MetricQueries(total_query=total_query, error_query=fallback_error)
+    raw = sli.get("raw")
+    if isinstance(raw, dict) and raw.get("error_ratio_query"):
+        return MetricQueries(
+            total_query=fallback_total,
+            error_query=str(raw["error_ratio_query"]),
+        )
+    return MetricQueries(total_query=fallback_total, error_query=fallback_error)
+
+
+def _load_sloth_specs(document: dict[str, Any]) -> list[SLOSpec]:
+    service = str(document.get("service") or "").strip()
+    if not service:
+        raise SpecError("Sloth spec is missing service")
+    slos = document.get("slos")
+    if not isinstance(slos, list) or not slos:
+        raise SpecError("Sloth spec is missing slos")
+    specs: list[SLOSpec] = []
+    for index, raw in enumerate(slos):
+        if not isinstance(raw, dict):
+            raise SpecError(f"Sloth slos[{index}] must be a mapping")
+        name = str(raw.get("name") or f"slo_{index + 1}")
+        objective = _as_objective(raw.get("objective"))
+        window = "30d"
+        labels = raw.get("labels")
+        if isinstance(raw.get("duration"), str):
+            window = str(raw["duration"])
+        elif isinstance(labels, dict) and labels.get("window"):
+            window = str(labels["window"])
+        tiers = _mapping_tiers(raw.get("burn_rate_tiers") or raw.get("alerting_tiers"))
+        if not tiers:
+            tiers = default_tiers()
+        specs.append(
+            SLOSpec(
+                name=name,
+                service=service,
+                objective=objective,
+                window_days=duration_to_days(window),
+                tiers=tiers,
+                queries=_sloth_queries(raw.get("sli"), service),
+                source_format="sloth",
+                recording_windows=_recording_windows_for(raw, tiers, window),
+            )
+        )
+    return specs
+
+
+def _is_openslo(document: dict[str, Any]) -> bool:
+    api_version = str(document.get("apiVersion") or "")
+    kind = str(document.get("kind") or "")
+    return api_version.startswith("openslo/") or kind == "SLO"
+
+
+def _is_sloth(document: dict[str, Any]) -> bool:
+    version = str(document.get("version") or "")
+    return version.startswith("prometheus/") or (
+        "slos" in document and "service" in document and "availability" not in document
+    )
+
+
+def _is_lab(document: dict[str, Any]) -> bool:
+    return "availability" in document or "burn_rate_tiers" in document
+
+
+def _read_documents(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        raise SpecError(f"SLO spec not found: {path}")
     try:
         documents = [
             item
-            for item in yaml.safe_load_all(spec_path.read_text(encoding="utf-8"))
+            for item in yaml.safe_load_all(path.read_text(encoding="utf-8"))
             if item is not None
         ]
     except yaml.YAMLError as exc:
-        raise SpecError(f"invalid YAML in {spec_path}: {exc}") from exc
+        raise SpecError(f"invalid YAML in {path}: {exc}") from exc
     if not documents:
-        raise SpecError(f"empty SLO spec: {spec_path}")
+        raise SpecError(f"empty SLO spec: {path}")
     mappings = [item for item in documents if isinstance(item, dict)]
     if not mappings:
-        raise SpecError(f"SLO spec must be a YAML mapping: {spec_path}")
+        raise SpecError(f"SLO spec must be a YAML mapping: {path}")
+    return mappings
 
-    primary = mappings[0]
-    api_version = str(primary.get("apiVersion") or "")
-    kind = str(primary.get("kind") or "")
-    if api_version.startswith("openslo/") or kind == "SLO":
-        extras = mappings[1:]
-        return _load_openslo_spec(primary, extras)
-    if "availability" in primary or "burn_rate_tiers" in primary:
-        return _load_lab_spec(primary)
-    raise SpecError(f"unrecognized SLO spec format: {spec_path}")
+
+def _specs_from_documents(documents: list[dict[str, Any]], path: Path) -> list[SLOSpec]:
+    specs: list[SLOSpec] = []
+    for document in documents:
+        kind = str(document.get("kind") or "")
+        if _is_sloth(document):
+            specs.extend(_load_sloth_specs(document))
+            continue
+        if _is_openslo(document) and kind in {"", "SLO"}:
+            extras = [item for item in documents if item is not document]
+            specs.append(_load_openslo_spec(document, extras))
+            continue
+        if _is_lab(document):
+            specs.append(_load_lab_spec(document))
+            continue
+        if kind.lower() == "alertpolicy":
+            continue
+        if specs:
+            continue
+        raise SpecError(f"unrecognized SLO spec format: {path}")
+    if not specs:
+        raise SpecError(f"unrecognized SLO spec format: {path}")
+    return specs
+
+
+def load_slo_specs(paths: str | Path | Sequence[str | Path]) -> list[SLOSpec]:
+    if isinstance(paths, (str, Path)):
+        path_list: list[str | Path] = [paths]
+    else:
+        path_list = list(paths)
+    if not path_list:
+        raise SpecError("at least one --spec path is required")
+    specs: list[SLOSpec] = []
+    for item in path_list:
+        path = Path(item)
+        specs.extend(_specs_from_documents(_read_documents(path), path))
+    if not specs:
+        raise SpecError("no SLO specifications were loaded")
+    return specs
+
+
+def load_slo_spec(path: str | Path) -> SLOSpec:
+    specs = load_slo_specs(path)
+    return specs[0]

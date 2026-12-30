@@ -2,101 +2,43 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
-from typing import Any
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
 
-from slo_backtest.loader import Incident, TimeSeries
-from slo_backtest.spec import BurnTier, SLOSpec
+from slo_backtest.models import (
+    AlertEpisode,
+    BacktestResult,
+    BurnTier,
+    CompareResult,
+    Incident,
+    MultiBacktestResult,
+    SLOSpec,
+    TimeSeries,
+    TuneCandidate,
+)
+from slo_backtest.spec import default_tiers, parse_duration
 
 SEVERITY_RANK = {"ticket": 1, "page": 2, "none": 0}
 
+TUNE_FAST_BURNS = (14.4, 16.0, 18.0, 20.0)
+TUNE_FAST_SHORTS = ("5m",)
+TUNE_FAST_LONGS = ("1h",)
+TUNE_SLOW_BURNS = (6.0, 7.0, 7.5, 8.5, 10.0)
+TUNE_SLOW_SHORTS = ("30m", "1h")
+TUNE_SLOW_LONGS = ("6h",)
 
-@dataclass(frozen=True)
-class AlertEpisode:
-    tier: str
-    severity: str
-    start_ts: float
-    end_ts: float
-    duration_minutes: float
-    peak_burn_rate: float
-
-    def to_dict(self) -> dict[str, Any]:
-        payload = asdict(self)
-        payload["start_ts"] = isoformat(self.start_ts)
-        payload["end_ts"] = isoformat(self.end_ts)
-        return payload
-
-
-@dataclass
-class BacktestSummary:
-    spec_name: str
-    service: str
-    objective: float
-    page_alerts_count: int
-    ticket_alerts_count: int
-    total_paging_minutes: float
-    total_ticket_minutes: float
-    error_budget_consumed_pct: float
-    episodes: list[AlertEpisode] = field(default_factory=list)
-    missed_incidents: list[Incident] = field(default_factory=list)
-    mean_time_to_detect_minutes: float | None = None
-    detected_incidents: int = 0
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "spec_name": self.spec_name,
-            "service": self.service,
-            "objective": self.objective,
-            "page_alerts_count": self.page_alerts_count,
-            "ticket_alerts_count": self.ticket_alerts_count,
-            "total_paging_minutes": self.total_paging_minutes,
-            "total_ticket_minutes": self.total_ticket_minutes,
-            "error_budget_consumed_pct": self.error_budget_consumed_pct,
-            "mean_time_to_detect_minutes": self.mean_time_to_detect_minutes,
-            "detected_incidents": self.detected_incidents,
-            "episodes": [episode.to_dict() for episode in self.episodes],
-            "missed_incidents": [
-                {
-                    "id": incident.id,
-                    "name": incident.name,
-                    "start_ts": isoformat(incident.start_ts),
-                    "end_ts": isoformat(incident.end_ts),
-                    "min_severity": incident.min_severity,
-                }
-                for incident in self.missed_incidents
-            ],
-        }
-
-
-@dataclass
-class CompareResult:
-    baseline: BacktestSummary
-    candidate: BacktestSummary
-    page_alerts_delta: int
-    paging_minutes_delta: float
-    ticket_alerts_delta: int
-    ticket_minutes_delta: float
-    missed_incidents_delta: int
-    mttd_delta_minutes: float | None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "baseline": self.baseline.to_dict(),
-            "candidate": self.candidate.to_dict(),
-            "deltas": {
-                "page_alerts_count": self.page_alerts_delta,
-                "total_paging_minutes": self.paging_minutes_delta,
-                "ticket_alerts_count": self.ticket_alerts_delta,
-                "total_ticket_minutes": self.ticket_minutes_delta,
-                "missed_incidents": self.missed_incidents_delta,
-                "mean_time_to_detect_minutes": self.mttd_delta_minutes,
-            },
-        }
-
-
-def isoformat(ts: float) -> str:
-    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+__all__ = [
+    "AlertEpisode",
+    "BacktestResult",
+    "CompareResult",
+    "MultiBacktestResult",
+    "TuneCandidate",
+    "compare_backtests",
+    "run_backtest",
+    "run_multi_backtest",
+    "suggest_thresholds",
+    "window_ratio",
+]
 
 
 def _window_bounds(points_ts: list[float], index: int, window_seconds: int) -> tuple[int, int]:
@@ -259,7 +201,7 @@ def error_budget_consumed_pct(spec: SLOSpec, series: TimeSeries) -> float:
     return actual_ratio / budget * 100.0
 
 
-def run_backtest(spec: SLOSpec, series: TimeSeries) -> BacktestSummary:
+def run_backtest(spec: SLOSpec, series: TimeSeries) -> BacktestResult:
     if not series.points:
         raise ValueError("time series has no points")
     timestamps, error_prefix, total_prefix = _prefix_sums(series)
@@ -276,7 +218,7 @@ def run_backtest(spec: SLOSpec, series: TimeSeries) -> BacktestSummary:
     missed, mttd, detected = _incident_detection(
         series.incidents, episodes, series.step_seconds
     )
-    return BacktestSummary(
+    return BacktestResult(
         spec_name=spec.name,
         service=spec.service,
         objective=spec.objective,
@@ -292,13 +234,35 @@ def run_backtest(spec: SLOSpec, series: TimeSeries) -> BacktestSummary:
     )
 
 
+def _series_for_spec(
+    spec: SLOSpec,
+    series_map: Mapping[str, TimeSeries],
+) -> TimeSeries:
+    for key in (spec.key(), spec.name, spec.service):
+        if key in series_map:
+            return series_map[key]
+    if len(series_map) == 1:
+        return next(iter(series_map.values()))
+    raise ValueError(f"no time series found for SLO {spec.key()}")
+
+
+def run_multi_backtest(
+    specs: Sequence[SLOSpec],
+    series_map: Mapping[str, TimeSeries],
+) -> MultiBacktestResult:
+    if not specs:
+        raise ValueError("at least one SLO spec is required")
+    results = [run_backtest(spec, _series_for_spec(spec, series_map)) for spec in specs]
+    return MultiBacktestResult(results=results)
+
+
 def _delta(candidate: float | None, baseline: float | None) -> float | None:
     if candidate is None or baseline is None:
         return None
     return candidate - baseline
 
 
-def compare_backtests(baseline: BacktestSummary, candidate: BacktestSummary) -> CompareResult:
+def compare_backtests(baseline: BacktestResult, candidate: BacktestResult) -> CompareResult:
     return CompareResult(
         baseline=baseline,
         candidate=candidate,
@@ -312,3 +276,104 @@ def compare_backtests(baseline: BacktestSummary, candidate: BacktestSummary) -> 
             baseline.mean_time_to_detect_minutes,
         ),
     )
+
+
+def _tier(
+    name: str,
+    burn_rate: float,
+    short_window: str,
+    long_window: str,
+    severity: str,
+) -> BurnTier:
+    return BurnTier(
+        name=name,
+        burn_rate=burn_rate,
+        short_window=short_window,
+        long_window=long_window,
+        short_window_seconds=parse_duration(short_window),
+        long_window_seconds=parse_duration(long_window),
+        severity=severity,
+    )
+
+
+def _ticket_tiers(spec: SLOSpec) -> list[BurnTier]:
+    tickets = [tier for tier in spec.tiers if tier.severity == "ticket"]
+    if tickets:
+        return tickets
+    return [tier for tier in default_tiers() if tier.severity == "ticket"]
+
+
+def _candidate_spec(
+    spec: SLOSpec,
+    fast_burn: float,
+    fast_short: str,
+    fast_long: str,
+    slow_burn: float,
+    slow_short: str,
+    slow_long: str,
+) -> SLOSpec:
+    tiers = [
+        _tier("fast_burn_page", fast_burn, fast_short, fast_long, "page"),
+        _tier("medium_burn_page", slow_burn, slow_short, slow_long, "page"),
+        *_ticket_tiers(spec),
+    ]
+    return replace(spec, tiers=tiers)
+
+
+def suggest_thresholds(
+    spec: SLOSpec,
+    series: TimeSeries,
+    max_candidates: int = 5,
+) -> list[TuneCandidate]:
+    if max_candidates <= 0:
+        raise ValueError("max_candidates must be positive")
+    if not series.incidents:
+        raise ValueError("threshold tuning requires labeled incidents")
+
+    ranked: list[TuneCandidate] = []
+    for fast_burn in TUNE_FAST_BURNS:
+        for fast_short in TUNE_FAST_SHORTS:
+            for fast_long in TUNE_FAST_LONGS:
+                for slow_burn in TUNE_SLOW_BURNS:
+                    for slow_short in TUNE_SLOW_SHORTS:
+                        for slow_long in TUNE_SLOW_LONGS:
+                            candidate_spec = _candidate_spec(
+                                spec,
+                                fast_burn,
+                                fast_short,
+                                fast_long,
+                                slow_burn,
+                                slow_short,
+                                slow_long,
+                            )
+                            result = run_backtest(candidate_spec, series)
+                            if result.missed_incidents:
+                                continue
+                            ranked.append(
+                                TuneCandidate(
+                                    fast_burn=fast_burn,
+                                    fast_short=fast_short,
+                                    fast_long=fast_long,
+                                    slow_burn=slow_burn,
+                                    slow_short=slow_short,
+                                    slow_long=slow_long,
+                                    page_alerts_count=result.page_alerts_count,
+                                    total_paging_minutes=result.total_paging_minutes,
+                                    missed_incidents=len(result.missed_incidents),
+                                    mean_time_to_detect_minutes=result.mean_time_to_detect_minutes,
+                                    ticket_alerts_count=result.ticket_alerts_count,
+                                    total_ticket_minutes=result.total_ticket_minutes,
+                                )
+                            )
+    ranked.sort(
+        key=lambda item: (
+            item.total_paging_minutes,
+            item.mean_time_to_detect_minutes
+            if item.mean_time_to_detect_minutes is not None
+            else float("inf"),
+            item.fast_burn,
+            item.slow_burn,
+            item.slow_short,
+        )
+    )
+    return ranked[:max_candidates]
