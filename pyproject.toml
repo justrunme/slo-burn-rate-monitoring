@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "slo-backtest"
+version = "0.1.0"
+description = "Backtest multi-window multi-burn-rate SLO alerts against recorded fixtures or Prometheus."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dependencies = ["PyYAML"]
+
+[project.scripts]
+slo-backtest = "slo_backtest.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

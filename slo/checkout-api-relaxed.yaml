@@ -1,0 +1,48 @@
+service: checkout-api
+description: Relaxed availability burn-rate thresholds for checkout-api compare runs.
+
+availability:
+  name: availability-relaxed
+  objective: 0.999
+  window: 30d
+  sli:
+    type: availability
+    total_metric: http_requests_total
+    error_metric: http_requests_total
+    selector:
+      service: checkout-api
+    error_matcher: code=~"5.."
+    good_matcher: code!~"5.."
+
+recording:
+  error_ratio_windows:
+    - 5m
+    - 30m
+    - 1h
+    - 2h
+    - 6h
+    - 1d
+    - 3d
+    - 30d
+
+burn_rate_tiers:
+  - name: fast_burn_page
+    burn_rate: 20.0
+    short_window: 5m
+    long_window: 1h
+    severity: page
+  - name: medium_burn_page
+    burn_rate: 10.0
+    short_window: 30m
+    long_window: 6h
+    severity: page
+  - name: slow_burn_ticket
+    burn_rate: 4.0
+    short_window: 2h
+    long_window: 1d
+    severity: ticket
+  - name: chronic_burn_ticket
+    burn_rate: 1.5
+    short_window: 6h
+    long_window: 3d
+    severity: ticket
