@@ -17,6 +17,7 @@ trap cleanup EXIT
 
 rm -rf "${WORKDIR}"
 mkdir -p "${TSDB_DIR}"
+chmod 777 "${TSDB_DIR}"
 
 slo-backtest gen-openmetrics \
   --output "${METRICS_FILE}" \
