@@ -1,0 +1,110 @@
+rule_files:
+  - ../rules/slo-rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  - name: healthy traffic with zero errors fires no burn-rate alerts
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{service="checkout-api",code="200"}'
+        values: "0+1000x370"
+      - series: 'http_requests_total{service="checkout-api",code="500"}'
+        values: "0+0x370"
+    alert_rule_test:
+      - eval_time: 6h
+        alertname: CheckoutApiFastBurnPage
+        exp_alerts: []
+      - eval_time: 6h
+        alertname: CheckoutApiMediumBurnPage
+        exp_alerts: []
+      - eval_time: 6h
+        alertname: CheckoutApiSlowBurnTicket
+        exp_alerts: []
+      - eval_time: 6h
+        alertname: CheckoutApiChronicBurnTicket
+        exp_alerts: []
+
+  - name: sustained 2 percent errors for 1h fires fast burn page
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{service="checkout-api",code="200"}'
+        values: "0+980x70"
+      - series: 'http_requests_total{service="checkout-api",code="500"}'
+        values: "0+20x70"
+    alert_rule_test:
+      - eval_time: 1h
+        alertname: CheckoutApiFastBurnPage
+        exp_alerts:
+          - exp_labels:
+              service: checkout-api
+              slo: availability
+              severity: page
+              tier: fast_burn_page
+            exp_annotations:
+              summary: "checkout-api availability fast burn page"
+              description: "The 5m and 1h error ratios are both above 14.4 times the 30d error budget burn rate for the 99.9% availability SLO."
+              runbook: "Inspect checkout-api 5xx responses, recent releases, and downstream dependencies. Confirm the burn on the Grafana SLO dashboard and follow the on-call path that matches the alert severity."
+
+  - name: sustained 0.8 percent errors for 6h fires medium burn page
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{service="checkout-api",code="200"}'
+        values: "0+992x370"
+      - series: 'http_requests_total{service="checkout-api",code="500"}'
+        values: "0+8x370"
+    alert_rule_test:
+      - eval_time: 6h
+        alertname: CheckoutApiMediumBurnPage
+        exp_alerts:
+          - exp_labels:
+              service: checkout-api
+              slo: availability
+              severity: page
+              tier: medium_burn_page
+            exp_annotations:
+              summary: "checkout-api availability medium burn page"
+              description: "The 30m and 6h error ratios are both above 6.0 times the 30d error budget burn rate for the 99.9% availability SLO."
+              runbook: "Inspect checkout-api 5xx responses, recent releases, and downstream dependencies. Confirm the burn on the Grafana SLO dashboard and follow the on-call path that matches the alert severity."
+      - eval_time: 6h
+        alertname: CheckoutApiFastBurnPage
+        exp_alerts: []
+
+  - name: sustained 0.4 percent errors for 24h fires slow burn ticket
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{service="checkout-api",code="200"}'
+        values: "0+996x1500"
+      - series: 'http_requests_total{service="checkout-api",code="500"}'
+        values: "0+4x1500"
+    alert_rule_test:
+      - eval_time: 24h
+        alertname: CheckoutApiSlowBurnTicket
+        exp_alerts:
+          - exp_labels:
+              service: checkout-api
+              slo: availability
+              severity: ticket
+              tier: slow_burn_ticket
+            exp_annotations:
+              summary: "checkout-api availability slow burn ticket"
+              description: "The 2h and 1d error ratios are both above 3.0 times the 30d error budget burn rate for the 99.9% availability SLO."
+              runbook: "Inspect checkout-api 5xx responses, recent releases, and downstream dependencies. Confirm the burn on the Grafana SLO dashboard and follow the on-call path that matches the alert severity."
+      - eval_time: 24h
+        alertname: CheckoutApiFastBurnPage
+        exp_alerts: []
+      - eval_time: 24h
+        alertname: CheckoutApiMediumBurnPage
+        exp_alerts: []
+
+  - name: brief 3 minute spike then recovery does not keep fast burn firing
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{service="checkout-api",code="200"}'
+        values: "0+1000x30 30500+500x3 32000+1000x20"
+      - series: 'http_requests_total{service="checkout-api",code="500"}'
+        values: "0+0x30 500+500x3 1500+0x20"
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: CheckoutApiFastBurnPage
+        exp_alerts: []
